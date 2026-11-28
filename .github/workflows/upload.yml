@@ -1,0 +1,100 @@
+name: Upload Video
+
+on:
+  workflow_dispatch:
+    inputs:
+      topic:
+        description: "Song topic in English (for title and description)"
+        default: "brushing teeth"
+      privacy:
+        description: "private or public"
+        default: "private"
+
+jobs:
+  upload:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: pip install requests google-api-python-client google-auth
+      - name: Upload inbox/video.mp4
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
+          YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
+          YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
+          TOPIC: ${{ github.event.inputs.topic }}
+          PRIVACY: ${{ github.event.inputs.privacy }}
+        run: |
+          python - <<'PY'
+          import os, json, time, requests
+          from google.oauth2.credentials import Credentials
+          from googleapiclient.discovery import build
+          from googleapiclient.http import MediaFileUpload
+
+          topic = os.environ.get("TOPIC", "").strip() or "a fun kids song"
+          MODELS = ["gemini-flash-latest", "gemini-3.5-flash", "gemini-3.5-flash-lite",
+                    "gemini-2.5-flash-lite", "gemini-2.5-flash"]
+          prompt = ("A cheerful kids song for a YouTube Short stars two friendly cartoon characters, "
+                    "Giggy and Pippa. Topic: " + topic + ". "
+                    'Return only JSON like {"title": "...", "description": "...", "tags": ["..."]}. '
+                    "Title under 50 characters, says what the song is about, no clickbait. "
+                    "Description: two short sentences for parents. Tags: 10 short search keywords.")
+          body = {"contents": [{"parts": [{"text": prompt}]}],
+                  "generationConfig": {"responseMimeType": "application/json", "temperature": 0.8}}
+          meta = None
+          for m in MODELS:
+              url = "https://generativelanguage.googleapis.com/v1beta/models/" + m + ":generateContent"
+              for _ in range(3):
+                  try:
+                      r = requests.post(url, params={"key": os.environ["GEMINI_API_KEY"]}, json=body, timeout=90)
+                      if r.status_code in (404, 400):
+                          break
+                      r.raise_for_status()
+                      meta = json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"])
+                      if isinstance(meta, list):
+                          meta = meta[0]
+                      break
+                  except Exception as e:
+                      print("retry", m, e)
+                      time.sleep(8)
+              if meta:
+                  break
+          if not meta:
+              meta = {"title": topic.title() + " Song", "description": "A happy song with Giggy and Pippa.", "tags": []}
+          title = str(meta["title"]).strip()[:80]
+          desc = str(meta.get("description", "")).strip()
+          base = ["kids songs", "nursery rhymes", "children's music", "Giggy", "Pippa", "GigglePlot"]
+          tags, size = [], 0
+          for t in [str(x).strip() for x in meta.get("tags", [])] + base:
+              if t and t.lower() not in [x.lower() for x in tags] and size + len(t) < 400:
+                  tags.append(t)
+                  size += len(t) + 1
+          print("Title:", title)
+          creds = Credentials(None, refresh_token=os.environ["YT_REFRESH_TOKEN"],
+                              token_uri="https://oauth2.googleapis.com/token",
+                              client_id=os.environ["YT_CLIENT_ID"],
+                              client_secret=os.environ["YT_CLIENT_SECRET"],
+                              scopes=["https://www.googleapis.com/auth/youtube.upload"])
+          yt = build("youtube", "v3", credentials=creds)
+          req_body = {
+              "snippet": {"title": title + " #shorts",
+                          "description": desc + "\n\nSing along with Giggy and Pippa!\n\n#shorts #kidssongs #nurseryrhymes",
+                          "tags": tags, "categoryId": "24",
+                          "defaultLanguage": "en", "defaultAudioLanguage": "en"},
+              "status": {"privacyStatus": os.environ.get("PRIVACY", "private").strip() or "private",
+                         "selfDeclaredMadeForKids": True}}
+          media = MediaFileUpload("inbox/video.mp4", mimetype="video/mp4", resumable=True)
+          req = yt.videos().insert(part="snippet,status", body=req_body, media_body=media)
+          resp = None
+          while resp is None:
+              _, resp = req.next_chunk()
+          vid = resp["id"]
+          print("Uploaded:", vid)
+          if os.path.exists("inbox/thumb.jpg"):
+              try:
+                  yt.thumbnails().set(videoId=vid, media_body=MediaFileUpload("inbox/thumb.jpg", mimetype="image/jpeg")).execute()
+                  print("Thumbnail set")
+              except Exception as e:
+                  print("Thumbnail failed:", e)
+          PY
